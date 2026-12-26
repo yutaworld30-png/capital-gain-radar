@@ -13,6 +13,7 @@ from prepare_cloudflare_private import (
 )
 from validate_output import validate_price_history_files
 from valuation_history import validate_valuation_bundle
+from weekly_prediction import validate_prediction_shards
 
 
 MAX_CLOUDFLARE_FILE_BYTES = 25 * 1024 * 1024
@@ -110,6 +111,20 @@ def validate_private_site(
                     errors.append("ランキング分割の銘柄数が一致しません。")
     except (OSError, json.JSONDecodeError) as error:
         errors.append(f"本人限定用ランキングJSONを読み込めません: {error}")
+        candidates = None
+
+    predictions_path = site / "data" / "weekly-predictions-v1.json"
+    if isinstance(candidates, dict) and candidates.get("weeklyPredictionSummary") and not predictions_path.is_file():
+        errors.append("本人限定用週5%予測台帳JSONを読み込めません。")
+    if predictions_path.is_file():
+        try:
+            predictions = _json(predictions_path)
+            if not isinstance(predictions, dict):
+                errors.append("本人限定用週5%予測台帳JSONがオブジェクトではありません。")
+            elif "recordsBundle" in predictions and predictions.get("recordsBundle") is not None:
+                errors.extend(validate_prediction_shards(predictions, lambda rel: _json(site / rel)))
+        except (OSError, json.JSONDecodeError) as error:
+            errors.append(f"本人限定用週5%予測台帳JSONを読み込めません: {error}")
 
     headers = site / "_headers"
     robots = site / "robots.txt"
