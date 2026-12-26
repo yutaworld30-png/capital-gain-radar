@@ -13,6 +13,7 @@ from prepare_cloudflare_private import (
 )
 from validate_output import validate_price_history_files
 from valuation_history import validate_valuation_bundle
+from weekly_prediction import WEEKLY_PREDICTION_BUNDLE_KEYS
 
 
 MAX_CLOUDFLARE_FILE_BYTES = 25 * 1024 * 1024
@@ -110,6 +111,68 @@ def validate_private_site(
                     errors.append("ランキング分割の銘柄数が一致しません。")
     except (OSError, json.JSONDecodeError) as error:
         errors.append(f"本人限定用ランキングJSONを読み込めません: {error}")
+
+    weekly_predictions_path = site / "data" / "weekly-predictions-v1.json"
+    if weekly_predictions_path.is_file():
+        try:
+            weekly_predictions = _json(weekly_predictions_path)
+            bundle = (
+                weekly_predictions.get("recordsBundle")
+                if isinstance(weekly_predictions, dict)
+                else None
+            )
+            if bundle is not None:
+                shards = bundle.get("shards") if isinstance(bundle, dict) else None
+                expected_count = bundle.get("recordCount") if isinstance(bundle, dict) else None
+                if (
+                    not isinstance(bundle, dict)
+                    or bundle.get("status") != "available"
+                    or bundle.get("schemaVersion") != 1
+                    or any(bundle.get(key) != weekly_predictions.get(key) for key in WEEKLY_PREDICTION_BUNDLE_KEYS)
+                    or isinstance(expected_count, bool)
+                    or not isinstance(expected_count, int)
+                    or expected_count <= 0
+                    or weekly_predictions.get("recordCount") != expected_count
+                    or not isinstance(shards, list)
+                    or not shards
+                    or weekly_predictions.get("records") != []
+                ):
+                    errors.append("週5%予測台帳分割の索引が不正です。")
+                else:
+                    count = 0
+                    prediction_ids: set[str] = set()
+                    for index, entry in enumerate(shards):
+                        expected_url = f"data/weekly-predictions/part-{index:03d}.json"
+                        if not isinstance(entry, dict) or entry.get("url") != expected_url:
+                            errors.append("週5%予測台帳分割のファイル指定が不正です。")
+                            break
+                        part = _json(site / expected_url)
+                        records = part.get("records") if isinstance(part, dict) else None
+                        if (
+                            not isinstance(part, dict)
+                            or part.get("schemaVersion") != 1
+                            or any(part.get(key) != weekly_predictions.get(key) for key in WEEKLY_PREDICTION_BUNDLE_KEYS)
+                            or not isinstance(records, list)
+                            or not records
+                            or len(records) != entry.get("recordCount")
+                        ):
+                            errors.append("週5%予測台帳分割の内容が不正です。")
+                            break
+                        count += len(records)
+                        invalid_id = False
+                        for record in records:
+                            prediction_id = str(record.get("predictionId") or "") if isinstance(record, dict) else ""
+                            if not prediction_id or prediction_id in prediction_ids:
+                                errors.append("週5%予測台帳分割に空または重複予測IDがあります。")
+                                invalid_id = True
+                                break
+                            prediction_ids.add(prediction_id)
+                        if invalid_id:
+                            break
+                    if count != expected_count:
+                        errors.append("週5%予測台帳分割の件数が一致しません。")
+        except (OSError, json.JSONDecodeError) as error:
+            errors.append(f"本人限定用週5%予測台帳JSONを読み込めません: {error}")
 
     headers = site / "_headers"
     robots = site / "robots.txt"
