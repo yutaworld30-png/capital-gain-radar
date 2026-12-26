@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import URLError
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
 from jquants_connector import (
@@ -51,7 +51,12 @@ from fundamental_store import (
 )
 from margin_history import update as update_margin_history
 from weekly_target import attach_weekly_targets
-from weekly_prediction import build_accuracy_summary, update_prediction_ledger
+from weekly_prediction import (
+    WEEKLY_PREDICTION_BUNDLE_KEYS,
+    WEEKLY_PREDICTION_SHARD_PATTERN,
+    build_accuracy_summary,
+    update_prediction_ledger,
+)
 from valuation_history import update_valuation_history
 from stock_universe import (
     UNIVERSE_ID, UNIVERSE_LABEL, TOPIX_MIN_COMPONENTS, TOPIX_MAX_COMPONENTS,
@@ -1974,6 +1979,82 @@ def _archive_score_versions(histories: list[dict[str, object]]) -> list[dict[str
             for _, archived in sorted(versions.items())]
 
 
+def _expand_weekly_predictions_bundle(
+    payload: dict[str, object],
+    *,
+    source_url: str | None = None,
+    local_dir: Path | None = None,
+    headers: dict[str, str] | None = None,
+) -> dict[str, object]:
+    if payload.get("recordsBundle") is None:
+        return payload
+    bundle = payload.get("recordsBundle")
+    expected_count = bundle.get("recordCount") if isinstance(bundle, dict) else None
+    shards = bundle.get("shards") if isinstance(bundle, dict) else None
+    if (
+        not isinstance(bundle, dict)
+        or bundle.get("status") != "available"
+        or bundle.get("schemaVersion") != 1
+        or any(bundle.get(key) != payload.get(key) for key in WEEKLY_PREDICTION_BUNDLE_KEYS)
+        or isinstance(expected_count, bool)
+        or not isinstance(expected_count, int)
+        or expected_count <= 0
+        or payload.get("recordCount") != expected_count
+        or not isinstance(shards, list)
+        or not shards
+    ):
+        raise ValueError("週5%予測台帳の分割索引が不正です。")
+    if source_url is None and local_dir is None:
+        raise ValueError("週5%予測台帳の分割ファイル取得元がありません。")
+    expected_origin = (
+        (urlparse(source_url).scheme, urlparse(source_url).netloc)
+        if source_url is not None
+        else None
+    )
+    combined: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
+    for index, entry in enumerate(shards):
+        expected_url = f"data/weekly-predictions/part-{index:03d}.json"
+        if (
+            not isinstance(entry, dict)
+            or entry.get("url") != expected_url
+            or not WEEKLY_PREDICTION_SHARD_PATTERN.fullmatch(expected_url)
+            or isinstance(entry.get("recordCount"), bool)
+            or not isinstance(entry.get("recordCount"), int)
+            or entry["recordCount"] <= 0
+        ):
+            raise ValueError("週5%予測台帳の分割ファイル指定が不正です。")
+        relative = expected_url.removeprefix("data/")
+        if source_url is not None:
+            shard_url = urljoin(source_url, relative)
+            if (urlparse(shard_url).scheme, urlparse(shard_url).netloc) != expected_origin:
+                raise ValueError("週5%予測台帳の分割ファイルURLのオリジンが一致しません。")
+            shard = load_json_url(shard_url, headers=headers)
+        else:
+            shard = json.loads((local_dir / relative).read_text(encoding="utf-8"))  # type: ignore[operator]
+        part_records = shard.get("records") if isinstance(shard, dict) else None
+        if (
+            not isinstance(shard, dict)
+            or shard.get("schemaVersion") != 1
+            or any(shard.get(key) != payload.get(key) for key in WEEKLY_PREDICTION_BUNDLE_KEYS)
+            or not isinstance(part_records, list)
+            or len(part_records) != entry["recordCount"]
+        ):
+            raise ValueError("週5%予測台帳の分割ファイル内容が不正です。")
+        for record in part_records:
+            prediction_id = str(record.get("predictionId") or "") if isinstance(record, dict) else ""
+            if not prediction_id or prediction_id in seen_ids:
+                raise ValueError("週5%予測台帳の分割ファイルに空または重複予測IDがあります。")
+            seen_ids.add(prediction_id)
+            combined.append(record)
+    if len(combined) != expected_count:
+        raise ValueError("週5%予測台帳の分割ファイル合計件数が一致しません。")
+    return {
+        **{key: value for key, value in payload.items() if key != "recordsBundle"},
+        "records": combined,
+    }
+
+
 def _load_existing_weekly_predictions() -> dict[str, object]:
     remote_required = os.environ.get(
         "WEEKLY_PREDICTIONS_REQUIRE_REMOTE", ""
@@ -1986,12 +2067,17 @@ def _load_existing_weekly_predictions() -> dict[str, object]:
     remote_error: Exception | None = None
     if should_load_remote:
         try:
+            headers = _remote_auth_headers()
             loaded = load_json_url(
                 prediction_url,
-                headers=_remote_auth_headers(),
+                headers=headers,
             )
             if isinstance(loaded, dict):
-                return loaded
+                return _expand_weekly_predictions_bundle(
+                    loaded,
+                    source_url=prediction_url,
+                    headers=headers,
+                )
             remote_error = ValueError("週5%予測台帳がJSONオブジェクトではありません。")
         except (
             URLError,
@@ -2010,8 +2096,11 @@ def _load_existing_weekly_predictions() -> dict[str, object]:
         try:
             loaded = json.loads(WEEKLY_PREDICTIONS_OUTPUT.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                return loaded
-        except (OSError, json.JSONDecodeError):
+                return _expand_weekly_predictions_bundle(
+                    loaded,
+                    local_dir=WEEKLY_PREDICTIONS_OUTPUT.parent,
+                )
+        except (OSError, json.JSONDecodeError, ValueError):
             pass
     return {"schemaVersion": 1, "records": []}
 

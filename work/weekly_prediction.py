@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from datetime import date, datetime, timedelta
 from statistics import mean, median
 from typing import Any
@@ -25,6 +26,16 @@ DEFAULT_RETENTION_DAYS = 400
 CONTROL_LIMIT_PER_PROFILE = 25
 EVALUATED_OUTCOMES = {"target-first", "stop-first", "expired", "ambiguous"}
 PRIMARY_OUTCOMES = {"target-first", "stop-first", "expired"}
+WEEKLY_PREDICTION_BUNDLE_KEYS = (
+    "generatedAt",
+    "predictionVersion",
+    "labelVersion",
+    "weeklyTargetVersion",
+    "scoreVersion",
+    "factorVersion",
+    "priceBasis",
+)
+WEEKLY_PREDICTION_SHARD_PATTERN = re.compile(r"data/weekly-predictions/part-\d{3}\.json\Z")
 
 STRICT_CHECK_LABELS = {
     "overallScore": "総合スコア75点以上",

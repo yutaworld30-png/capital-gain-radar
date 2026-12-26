@@ -15,6 +15,7 @@ from prepare_cloudflare_private import PRIVATE_SITE, prepare_private_site
 from validate_cloudflare_private import validate_private_site
 from validate_output import validate_price_history_files
 from valuation_history import validate_valuation_bundle
+from weekly_prediction import WEEKLY_PREDICTION_SHARD_PATTERN
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,6 +99,25 @@ def prepare_us_release(base: str, us_market: Path, destination: Path = PRIVATE_S
             if not isinstance(relative, str) or not SHARD_PATTERN.fullmatch(relative):
                 raise RuntimeError("本人限定版のランキング分割ファイル指定が不正です。")
             shards[relative] = remote_json(base, relative)[0]
+    weekly_shards: dict[str, bytes] = {}
+    weekly_predictions = remote["weekly-predictions-v1.json"][1]
+    weekly_bundle = weekly_predictions.get("recordsBundle")
+    if weekly_bundle is not None:
+        if not isinstance(weekly_bundle, dict) or weekly_bundle.get("status") != "available":
+            raise RuntimeError("本人限定版の週5%予測台帳分割索引が不正です。")
+        entries = weekly_bundle.get("shards")
+        if not isinstance(entries, list) or not entries:
+            raise RuntimeError("本人限定版の週5%予測台帳分割索引が不正です。")
+        for index, shard in enumerate(entries):
+            relative = shard.get("url") if isinstance(shard, dict) else None
+            expected = f"data/weekly-predictions/part-{index:03d}.json"
+            if (
+                not isinstance(relative, str)
+                or relative != expected
+                or not WEEKLY_PREDICTION_SHARD_PATTERN.fullmatch(relative)
+            ):
+                raise RuntimeError("本人限定版の週5%予測台帳分割ファイル指定が不正です。")
+            weekly_shards[relative] = remote_json(base, relative)[0]
     price_files: dict[str, bytes] = {}
     price_bundle = candidates.get("priceHistoryBundle")
     if isinstance(price_bundle, dict) and price_bundle.get("status") == "available":
@@ -128,14 +148,18 @@ def prepare_us_release(base: str, us_market: Path, destination: Path = PRIVATE_S
         prepare_private_site(private_analysis=private_analysis, destination=destination,
                              validate_public_analysis=False)
 
-    shard_dir = (destination / "data" / "search-universe").resolve()
-    if shard_dir.is_dir():
-        if not shard_dir.is_relative_to(destination.resolve()):
-            raise RuntimeError("ランキング分割ファイルの置き場所が不正です。")
-        shutil.rmtree(shard_dir)
+    for folder_name, label in (
+        ("search-universe", "ランキング分割ファイル"),
+        ("weekly-predictions", "週5%予測台帳分割ファイル"),
+    ):
+        shard_dir = (destination / "data" / folder_name).resolve()
+        if shard_dir.is_dir():
+            if not shard_dir.is_relative_to(destination.resolve()):
+                raise RuntimeError(f"{label}の置き場所が不正です。")
+            shutil.rmtree(shard_dir)
     for name, (raw, _payload) in remote.items():
         (destination / "data" / name).write_bytes(raw)
-    for relative, raw in {**shards, **price_files, **valuation_files}.items():
+    for relative, raw in {**shards, **weekly_shards, **price_files, **valuation_files}.items():
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)

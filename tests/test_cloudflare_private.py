@@ -235,6 +235,180 @@ class CloudflarePrivateTests(unittest.TestCase):
             (destination / bundle["shards"][0]["url"]).unlink()
             self.assertTrue(any("ランキングJSON" in error for error in validate_private_site(destination, public_site=public_site)))
 
+    def test_private_stage_shards_large_weekly_predictions_without_changing_source(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            public_site = root / "outputs"
+            (public_site / "data").mkdir(parents=True)
+            (public_site / "investment-candidate-app.html").write_text("app", encoding="utf-8")
+            (public_site / "data" / "nikkei225-analysis.json").write_text(
+                json.dumps(analysis(PUBLIC_DISTRIBUTION_MODE)), encoding="utf-8",
+            )
+            private_analysis = root / "private-analysis.json"
+            private_analysis.write_text(
+                json.dumps(analysis(PRIVATE_CLOUD_DISTRIBUTION_MODE)), encoding="utf-8",
+            )
+            (public_site / "data" / "latest-candidates.json").write_text(
+                json.dumps({"generatedAt": "2026-12-25T16:10:00+09:00"}), encoding="utf-8",
+            )
+            original = {
+                "schemaVersion": 1,
+                "generatedAt": "2026-12-25T16:10:00+09:00",
+                "predictionVersion": "weekly-prediction-v1.0",
+                "labelVersion": "next-open-5sessions-target-stop-v1.0",
+                "weeklyTargetVersion": "weekly-5pct-v1.0",
+                "scoreVersion": "3.0.0",
+                "factorVersion": "test-v1",
+                "priceBasis": "adjusted-ohlc",
+                "recordCount": 4,
+                "records": [
+                    {"predictionId": f"pred-{index}", "signalDate": "2026-12-25", "note": "x" * 500}
+                    for index in range(4)
+                ],
+            }
+            predictions_path = public_site / "data" / "weekly-predictions-v1.json"
+            predictions_path.write_text(json.dumps(original), encoding="utf-8")
+            source_bytes = predictions_path.read_bytes()
+            with (patch.object(private_deploy, "MAX_INLINE_WEEKLY_PREDICTIONS_BYTES", 300),
+                  patch.object(private_deploy, "MAX_WEEKLY_PREDICTION_SHARD_BYTES", 2200)):
+                destination = prepare_private_site(
+                    public_site=public_site,
+                    private_analysis=private_analysis,
+                    destination=root / "private-site",
+                )
+            self.assertEqual(predictions_path.read_bytes(), source_bytes)
+            manifest_path = destination / "data" / "weekly-predictions-v1.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            bundle = manifest["recordsBundle"]
+            self.assertEqual(manifest["records"], [])
+            self.assertEqual(manifest["recordCount"], 4)
+            self.assertEqual(bundle["recordCount"], 4)
+            self.assertGreater(len(bundle["shards"]), 1)
+            self.assertEqual(validate_private_site(destination, public_site=public_site), [])
+
+            # Missing shard must fail validation
+            first_shard_path = destination / bundle["shards"][0]["url"]
+            first_shard_bytes = first_shard_path.read_bytes()
+            first_shard_path.unlink()
+            self.assertTrue(
+                any("週5%予測台帳" in error for error in validate_private_site(destination, public_site=public_site))
+            )
+            first_shard_path.write_bytes(first_shard_bytes)
+
+            # Duplicate predictionId across shards must fail validation
+            second_shard_path = destination / bundle["shards"][1]["url"]
+            second_shard_bytes = second_shard_path.read_bytes()
+            first_shard = json.loads(first_shard_bytes.decode("utf-8"))
+            second_shard = json.loads(second_shard_bytes.decode("utf-8"))
+            second_shard["records"][0]["predictionId"] = first_shard["records"][0]["predictionId"]
+            second_shard_path.write_text(json.dumps(second_shard), encoding="utf-8")
+            self.assertTrue(
+                any("重複予測ID" in error for error in validate_private_site(destination, public_site=public_site))
+            )
+            second_shard_path.write_bytes(second_shard_bytes)
+
+            # recordCount mismatch must fail validation
+            tampered = dict(manifest)
+            tampered["recordsBundle"] = {**bundle, "recordCount": 99}
+            manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+            self.assertTrue(
+                any("索引が不正" in error for error in validate_private_site(destination, public_site=public_site))
+            )
+
+    def test_load_existing_weekly_predictions_restores_sharded_and_unsharded_remote(self) -> None:
+        base_url = "https://capital-gain-radar-private.pages.dev/data/weekly-predictions-v1.json"
+        original = {
+            "schemaVersion": 1,
+            "generatedAt": "2026-12-25T16:10:00+09:00",
+            "predictionVersion": "weekly-prediction-v1.0",
+            "labelVersion": "next-open-5sessions-target-stop-v1.0",
+            "weeklyTargetVersion": "weekly-5pct-v1.0",
+            "scoreVersion": "3.0.0",
+            "factorVersion": "test-v1",
+            "priceBasis": "adjusted-ohlc",
+            "recordCount": 4,
+            "records": [
+                {"predictionId": f"pred-{index}", "signalDate": "2026-12-25", "note": "y" * 500}
+                for index in range(4)
+            ],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory) / "data"
+            data_dir.mkdir()
+            manifest_path = data_dir / "weekly-predictions-v1.json"
+            manifest_path.write_text(json.dumps(original), encoding="utf-8")
+            with (patch.object(private_deploy, "MAX_INLINE_WEEKLY_PREDICTIONS_BYTES", 300),
+                  patch.object(private_deploy, "MAX_WEEKLY_PREDICTION_SHARD_BYTES", 2200)):
+                private_deploy.shard_private_weekly_predictions(manifest_path)
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            remote_map = {base_url: manifest}
+            for entry in manifest["recordsBundle"]["shards"]:
+                shard_url = f"https://capital-gain-radar-private.pages.dev/{entry['url']}"
+                remote_map[shard_url] = json.loads((Path(directory) / entry["url"]).read_text(encoding="utf-8"))
+
+            calls: list[tuple[str, dict[str, str] | None]] = []
+
+            def fake_load(url: str, *, headers: dict[str, str] | None = None) -> dict[str, object]:
+                calls.append((url, headers))
+                if url not in remote_map:
+                    raise OSError("not found")
+                return remote_map[url]
+
+            env = {
+                "WEEKLY_PREDICTIONS_URL": base_url,
+                "WEEKLY_PREDICTIONS_REQUIRE_REMOTE": "true",
+                "PRIVATE_SERVICE_TOKEN": "test-svc-token",
+            }
+            with patch.dict(pipeline.os.environ, env), patch.object(pipeline, "load_json_url", side_effect=fake_load):
+                restored = pipeline._load_existing_weekly_predictions()
+
+            expected_urls = [base_url] + [
+                f"https://capital-gain-radar-private.pages.dev/{entry['url']}"
+                for entry in manifest["recordsBundle"]["shards"]
+            ]
+            self.assertEqual([url for url, _ in calls], expected_urls)
+            self.assertTrue(all("/data/data/" not in url for url, _ in calls))
+            self.assertTrue(
+                all(headers == {"X-Capital-Radar-Service": "test-svc-token"} for _, headers in calls)
+            )
+            self.assertNotIn("recordsBundle", restored)
+            self.assertEqual(restored["records"], original["records"])
+
+            # Unsharded remote file loads cleanly without fetching any shard
+            calls.clear()
+            with (patch.dict(pipeline.os.environ, env),
+                  patch.object(pipeline, "load_json_url", side_effect=lambda url, headers=None: (calls.append((url, headers)), original)[1])):
+                restored_plain = pipeline._load_existing_weekly_predictions()
+            self.assertEqual([url for url, _ in calls], [base_url])
+            self.assertEqual(restored_plain, original)
+
+            # Missing shard fails closed
+            first_shard_url = expected_urls[1]
+            missing_map = {k: v for k, v in remote_map.items() if k != first_shard_url}
+            with (patch.dict(pipeline.os.environ, env),
+                  patch.object(pipeline, "load_json_url", side_effect=lambda url, headers=None: missing_map[url] if url in missing_map else (_ for _ in ()).throw(OSError("404")))):
+                with self.assertRaises(RuntimeError):
+                    pipeline._load_existing_weekly_predictions()
+
+            # Tampered shard URL (traversal / cross-origin) fails closed
+            for bad_url in ("../evil.json", "https://evil.example/data/weekly-predictions/part-000.json"):
+                tampered_manifest = json.loads(json.dumps(manifest))
+                tampered_manifest["recordsBundle"]["shards"][0]["url"] = bad_url
+                with (patch.dict(pipeline.os.environ, env),
+                      patch.object(pipeline, "load_json_url", return_value=tampered_manifest)):
+                    with self.assertRaises(RuntimeError):
+                        pipeline._load_existing_weekly_predictions()
+
+            # Count mismatch fails closed
+            mismatch_manifest = json.loads(json.dumps(manifest))
+            mismatch_manifest["recordsBundle"]["shards"][0]["recordCount"] += 1
+            mismatch_map = {**remote_map, base_url: mismatch_manifest}
+            with (patch.dict(pipeline.os.environ, env),
+                  patch.object(pipeline, "load_json_url", side_effect=lambda url, headers=None: mismatch_map[url])):
+                with self.assertRaises(RuntimeError):
+                    pipeline._load_existing_weekly_predictions()
+
     def test_password_middleware_uses_signed_secure_cookie_and_fails_closed(self) -> None:
         source = (
             ROOT / "cloudflare" / "functions" / "_middleware.js"

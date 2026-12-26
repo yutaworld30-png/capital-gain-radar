@@ -134,6 +134,89 @@ class PrivateUsReleaseTests(unittest.TestCase):
                 self.assertTrue(restore_us_market("https://capital-gain-radar-private.pages.dev", Path(folder)))
             self.assertEqual(json.loads((Path(folder) / "data" / "us-market.json").read_text()), payload)
 
+    def test_us_release_preserves_sharded_weekly_predictions(self) -> None:
+        generation = "2026-12-25T13:23:00+00:00"
+        remote = {name: {"schemaVersion": 1} for name in DATA_FILES}
+        remote["latest-candidates.json"] = {"generatedAt": generation}
+        remote["fundamentals-state-v1.json"] = {"generatedAt": generation}
+        remote["nikkei225-analysis.json"] = {"distributionMode": "private-cloud"}
+        remote["weekly-predictions-v1.json"] = {
+            "schemaVersion": 1,
+            "generatedAt": generation,
+            "recordCount": 2,
+            "records": [],
+            "recordsBundle": {
+                "schemaVersion": 1,
+                "status": "available",
+                "recordCount": 2,
+                "shards": [
+                    {"url": "data/weekly-predictions/part-000.json", "recordCount": 1},
+                    {"url": "data/weekly-predictions/part-001.json", "recordCount": 1},
+                ],
+            },
+        }
+        remote["weekly-predictions/part-000.json"] = {
+            "schemaVersion": 1, "records": [{"predictionId": "p0"}],
+        }
+        remote["weekly-predictions/part-001.json"] = {
+            "schemaVersion": 1, "records": [{"predictionId": "p1"}],
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            us_file = root / "us-market.json"
+            us_file.write_text(json.dumps({"schemaVersion": 1, "asOf": "2026-12-24",
+                                           "usSectors": {"status": "available"}}), encoding="utf-8")
+            stage = root / "stage"
+
+            def fake_fetch(_base, relative):
+                data = remote[relative.removeprefix("data/")]
+                return json.dumps(data).encode(), data
+
+            def fake_prepare(*, private_analysis, destination, validate_public_analysis):
+                self.assertTrue(private_analysis.is_file())
+                self.assertFalse(validate_public_analysis)
+                (destination / "data" / "weekly-predictions").mkdir(parents=True)
+                (destination / "data" / "weekly-predictions" / "stale.json").write_text("{}", encoding="utf-8")
+
+            with patch("private_us_release.remote_json", side_effect=fake_fetch), \
+                 patch("private_us_release.prepare_private_site", side_effect=fake_prepare), \
+                 patch("private_us_release.validate_private_site", return_value=[]):
+                prepare_us_release("https://capital-gain-radar-private.pages.dev", us_file, stage)
+            self.assertEqual(
+                json.loads((stage / "data" / "weekly-predictions" / "part-000.json").read_text())["records"][0]["predictionId"],
+                "p0",
+            )
+            self.assertEqual(
+                json.loads((stage / "data" / "weekly-predictions" / "part-001.json").read_text())["records"][0]["predictionId"],
+                "p1",
+            )
+            self.assertFalse((stage / "data" / "weekly-predictions" / "stale.json").exists())
+
+            def missing_shard(base, relative):
+                if relative == "data/weekly-predictions/part-001.json":
+                    raise RuntimeError("weekly shard missing")
+                return fake_fetch(base, relative)
+
+            with patch("private_us_release.remote_json", side_effect=missing_shard):
+                with self.assertRaisesRegex(RuntimeError, "weekly shard missing"):
+                    prepare_us_release("https://capital-gain-radar-private.pages.dev", us_file, root / "missing-stage")
+
+            bad_remote = {
+                **remote,
+                "weekly-predictions-v1.json": {
+                    **remote["weekly-predictions-v1.json"],
+                    "recordsBundle": {"schemaVersion": 1, "status": "unavailable", "shards": []},
+                },
+            }
+
+            def bad_fetch(_base, relative):
+                data = bad_remote[relative.removeprefix("data/")]
+                return json.dumps(data).encode(), data
+
+            with patch("private_us_release.remote_json", side_effect=bad_fetch):
+                with self.assertRaisesRegex(RuntimeError, "週5%予測台帳分割索引が不正"):
+                    prepare_us_release("https://capital-gain-radar-private.pages.dev", us_file, root / "bad-stage")
+
 
 if __name__ == "__main__":
     unittest.main()
