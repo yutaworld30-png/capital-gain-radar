@@ -51,7 +51,12 @@ from fundamental_store import (
 )
 from margin_history import update as update_margin_history
 from weekly_target import attach_weekly_targets
-from weekly_prediction import build_accuracy_summary, update_prediction_ledger
+from weekly_prediction import (
+    PREDICTION_SHARD_URL_PATTERN,
+    build_accuracy_summary,
+    reassemble_prediction_ledger,
+    update_prediction_ledger,
+)
 from valuation_history import update_valuation_history
 from stock_universe import (
     UNIVERSE_ID, UNIVERSE_LABEL, TOPIX_MIN_COMPONENTS, TOPIX_MAX_COMPONENTS,
@@ -1974,6 +1979,15 @@ def _archive_score_versions(histories: list[dict[str, object]]) -> list[dict[str
             for _, archived in sorted(versions.items())]
 
 
+def _weekly_prediction_shard_url(prediction_url: str, shard_relative_url: str) -> str:
+    if not PREDICTION_SHARD_URL_PATTERN.fullmatch(shard_relative_url):
+        raise ValueError("週5%予測分割のファイル指定が不正です。")
+    base_url, separator, query = prediction_url.partition("?")
+    data_dir = base_url.rsplit("/", 1)[0]
+    relative = shard_relative_url.removeprefix("data/")
+    return f"{data_dir}/{relative}{separator}{query}" if separator else f"{data_dir}/{relative}"
+
+
 def _load_existing_weekly_predictions() -> dict[str, object]:
     remote_required = os.environ.get(
         "WEEKLY_PREDICTIONS_REQUIRE_REMOTE", ""
@@ -1986,12 +2000,19 @@ def _load_existing_weekly_predictions() -> dict[str, object]:
     remote_error: Exception | None = None
     if should_load_remote:
         try:
+            headers = _remote_auth_headers()
             loaded = load_json_url(
                 prediction_url,
-                headers=_remote_auth_headers(),
+                headers=headers,
             )
             if isinstance(loaded, dict):
-                return loaded
+                return reassemble_prediction_ledger(
+                    loaded,
+                    lambda rel: load_json_url(
+                        _weekly_prediction_shard_url(prediction_url, rel),
+                        headers=headers,
+                    ),
+                )
             remote_error = ValueError("週5%予測台帳がJSONオブジェクトではありません。")
         except (
             URLError,
@@ -2010,8 +2031,13 @@ def _load_existing_weekly_predictions() -> dict[str, object]:
         try:
             loaded = json.loads(WEEKLY_PREDICTIONS_OUTPUT.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                return loaded
-        except (OSError, json.JSONDecodeError):
+                return reassemble_prediction_ledger(
+                    loaded,
+                    lambda rel: json.loads(
+                        (WEEKLY_PREDICTIONS_OUTPUT.parent / rel.removeprefix("data/")).read_text(encoding="utf-8")
+                    ),
+                )
+        except (OSError, json.JSONDecodeError, ValueError, RuntimeError):
             pass
     return {"schemaVersion": 1, "records": []}
 

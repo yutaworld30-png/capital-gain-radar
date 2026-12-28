@@ -17,6 +17,7 @@ from market_analysis import (
     VALUATION_CALCULATION_VERSION,
     validate_analysis,
 )
+from weekly_prediction import PREDICTION_BUNDLE_META_KEYS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,8 @@ AUTH_SOURCE = ROOT / "cloudflare" / "functions"
 PRIVATE_MARKER = "private-deployment.json"
 MAX_INLINE_CANDIDATES_BYTES = 16 * 1024 * 1024
 MAX_CANDIDATE_SHARD_BYTES = 8 * 1024 * 1024
+MAX_INLINE_PREDICTIONS_BYTES = 16 * 1024 * 1024
+MAX_PREDICTION_SHARD_BYTES = 8 * 1024 * 1024
 
 
 class PrivateDeploymentError(RuntimeError):
@@ -120,6 +123,66 @@ def shard_private_candidates(path: Path) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
+def shard_private_weekly_predictions(path: Path) -> None:
+    if not path.is_file() or path.stat().st_size <= MAX_INLINE_PREDICTIONS_BYTES:
+        return
+    payload = _load_json(path, "週5%予測台帳JSON")
+    if isinstance(payload.get("recordsBundle"), dict) and payload.get("records") == []:
+        return
+    records = payload.get("records")
+    if not isinstance(records, list) or not records:
+        raise PrivateDeploymentError("分割する週5%予測レコードがありません。")
+    shard_dir = path.parent / "weekly-predictions"
+    if shard_dir.exists():
+        shutil.rmtree(shard_dir)
+    shard_dir.mkdir(exist_ok=True)
+    metadata = {key: payload.get(key) for key in PREDICTION_BUNDLE_META_KEYS}
+    shards: list[dict[str, object]] = []
+    part: list[object] = []
+    part_bytes = 512
+
+    def flush() -> None:
+        nonlocal part_bytes
+        if not part:
+            return
+        index = len(shards)
+        if index >= 1000:
+            raise PrivateDeploymentError("週5%予測分割ファイル数が上限を超えました。")
+        name = f"part-{index:03d}.json"
+        shard = {
+            "schemaVersion": 1,
+            "generatedAt": payload.get("generatedAt"),
+            **metadata,
+            "records": part[:],
+        }
+        encoded = json.dumps(shard, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(encoded) > MAX_PREDICTION_SHARD_BYTES:
+            raise PrivateDeploymentError(f"週5%予測分割ファイルが大きすぎます: {name}")
+        (shard_dir / name).write_bytes(encoded)
+        shards.append({"url": f"data/weekly-predictions/{name}", "recordCount": len(part)})
+        part.clear()
+        part_bytes = 512
+
+    for record in records:
+        row_bytes = len(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if part and part_bytes + row_bytes + 1 > MAX_PREDICTION_SHARD_BYTES // 2:
+            flush()
+        part.append(record)
+        part_bytes += row_bytes + 1
+    flush()
+    payload["recordCount"] = len(records)
+    payload["records"] = []
+    payload["recordsBundle"] = {
+        "schemaVersion": 1,
+        "status": "available",
+        "generatedAt": payload.get("generatedAt"),
+        **metadata,
+        "recordCount": len(records),
+        "shards": shards,
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
 def prepare_private_site(
     *,
     public_site: Path = PUBLIC_SITE,
@@ -167,6 +230,7 @@ def prepare_private_site(
         shutil.copy2(financial_state_path, destination / "data" / STATE_PATH.name)
 
     shard_private_candidates(destination / "data" / "latest-candidates.json")
+    shard_private_weekly_predictions(destination / "data" / "weekly-predictions-v1.json")
 
     marker = {
         "schemaVersion": 1,

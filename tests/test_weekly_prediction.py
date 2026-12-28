@@ -12,12 +12,15 @@ WORK = ROOT / "work"
 sys.path.insert(0, str(WORK))
 
 from weekly_prediction import (  # noqa: E402
+    PREDICTION_BUNDLE_META_KEYS,
     build_accuracy_summary,
     evaluate_prediction,
+    reassemble_prediction_ledger,
     record_data_hash,
     update_prediction_ledger,
     validate_accuracy_summary,
     validate_prediction_ledger,
+    validate_prediction_shards,
 )
 from weekly_target import attach_weekly_targets  # noqa: E402
 
@@ -253,6 +256,123 @@ class WeeklyPredictionTests(unittest.TestCase):
 
         self.assertTrue(any("重複" in error for error in errors))
         self.assertTrue(any("未来" in error for error in errors))
+
+    def test_prediction_shards_round_trip_and_passthrough(self) -> None:
+        row = candidate_row()
+        dataset = {
+            "scoreVersion": "3.0.0",
+            "factorVersion": "topix-capital-gain-v3.0",
+            "priceBasis": "adjusted-ohlc",
+            "topixPrices": [{"code": "9999", "chartHistory": history_until_signal()}],
+            "searchUniverse": [row],
+            "candidates": [],
+        }
+        attach_weekly_targets(dataset)
+        ledger = update_prediction_ledger(dataset, "2026-04-10T16:10:00+09:00")
+        self.assertGreaterEqual(ledger["recordCount"], 2)
+
+        # Unsharded ledger passes through unchanged.
+        passthrough = reassemble_prediction_ledger(ledger, lambda _url: (_ for _ in ()).throw(AssertionError("unexpected load")))
+        self.assertIs(passthrough, ledger)
+
+        meta = {key: ledger[key] for key in PREDICTION_BUNDLE_META_KEYS}
+        first_records = ledger["records"][:1]
+        second_records = ledger["records"][1:]
+        shards = {
+            "data/weekly-predictions/part-000.json": {
+                "schemaVersion": 1,
+                "generatedAt": ledger["generatedAt"],
+                **meta,
+                "records": copy.deepcopy(first_records),
+            },
+            "data/weekly-predictions/part-001.json": {
+                "schemaVersion": 1,
+                "generatedAt": ledger["generatedAt"],
+                **meta,
+                "records": copy.deepcopy(second_records),
+            },
+        }
+        manifest = {
+            **{key: value for key, value in ledger.items() if key != "records"},
+            "records": [],
+            "recordsBundle": {
+                "schemaVersion": 1,
+                "status": "available",
+                "generatedAt": ledger["generatedAt"],
+                **meta,
+                "recordCount": ledger["recordCount"],
+                "shards": [
+                    {"url": "data/weekly-predictions/part-000.json", "recordCount": len(first_records)},
+                    {"url": "data/weekly-predictions/part-001.json", "recordCount": len(second_records)},
+                ],
+            },
+        }
+        self.assertEqual(validate_prediction_shards(manifest, lambda url: shards[url]), [])
+        restored = reassemble_prediction_ledger(manifest, lambda url: shards[url])
+        self.assertNotIn("recordsBundle", restored)
+        self.assertEqual(restored["records"], ledger["records"])
+        self.assertEqual(validate_prediction_ledger(restored, dataset), [])
+        self.assertEqual(
+            build_accuracy_summary(restored, "2026-04-10T16:10:00+09:00"),
+            build_accuracy_summary(ledger, "2026-04-10T16:10:00+09:00"),
+        )
+
+    def test_prediction_shards_fail_closed_on_missing_mismatch_or_duplicate(self) -> None:
+        meta = {
+            "predictionVersion": "weekly-prediction-v1.0",
+            "labelVersion": "next-open-5sessions-target-stop-v1.0",
+            "weeklyTargetVersion": "weekly-5pct-v1.0",
+            "scoreVersion": "3.0.0",
+            "factorVersion": "topix-capital-gain-v3.0",
+            "priceBasis": "adjusted-ohlc",
+        }
+        manifest = {
+            "schemaVersion": 1,
+            "generatedAt": "2026-12-25T17:48:29+09:00",
+            **meta,
+            "recordCount": 2,
+            "records": [],
+            "recordsBundle": {
+                "schemaVersion": 1,
+                "status": "available",
+                "generatedAt": "2026-12-25T17:48:29+09:00",
+                **meta,
+                "recordCount": 2,
+                "shards": [
+                    {"url": "data/weekly-predictions/part-000.json", "recordCount": 1},
+                    {"url": "data/weekly-predictions/part-001.json", "recordCount": 1},
+                ],
+            },
+        }
+        valid_shards = {
+            "data/weekly-predictions/part-000.json": {
+                "schemaVersion": 1, "generatedAt": "2026-12-25T17:48:29+09:00", **meta,
+                "records": [{"predictionId": "id-1"}],
+            },
+            "data/weekly-predictions/part-001.json": {
+                "schemaVersion": 1, "generatedAt": "2026-12-25T17:48:29+09:00", **meta,
+                "records": [{"predictionId": "id-2"}],
+            },
+        }
+
+        def raise_missing(_url: str) -> object:
+            raise FileNotFoundError("missing shard")
+
+        self.assertTrue(any("読み込めません" in e for e in validate_prediction_shards(manifest, raise_missing)))
+        with self.assertRaises(ValueError):
+            reassemble_prediction_ledger(manifest, raise_missing)
+
+        bad_count = copy.deepcopy(manifest)
+        bad_count["recordsBundle"]["recordCount"] = 3
+        self.assertTrue(any("索引" in e for e in validate_prediction_shards(bad_count, lambda u: valid_shards[u])))
+
+        bad_version = copy.deepcopy(valid_shards)
+        bad_version["data/weekly-predictions/part-001.json"]["scoreVersion"] = "2.9.9"
+        self.assertTrue(any("内容" in e for e in validate_prediction_shards(manifest, lambda u: bad_version[u])))
+
+        dup_shards = copy.deepcopy(valid_shards)
+        dup_shards["data/weekly-predictions/part-001.json"]["records"] = [{"predictionId": "id-1"}]
+        self.assertTrue(any("重複" in e for e in validate_prediction_shards(manifest, lambda u: dup_shards[u])))
 
 
 if __name__ == "__main__":

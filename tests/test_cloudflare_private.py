@@ -235,6 +235,94 @@ class CloudflarePrivateTests(unittest.TestCase):
             (destination / bundle["shards"][0]["url"]).unlink()
             self.assertTrue(any("ランキングJSON" in error for error in validate_private_site(destination, public_site=public_site)))
 
+    def test_private_stage_shards_large_weekly_predictions_without_changing_source(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            public_site = root / "outputs"
+            (public_site / "data").mkdir(parents=True)
+            (public_site / "investment-candidate-app.html").write_text("app", encoding="utf-8")
+            (public_site / "data" / "nikkei225-analysis.json").write_text(
+                json.dumps(analysis(PUBLIC_DISTRIBUTION_MODE)), encoding="utf-8",
+            )
+            private_analysis = root / "private-analysis.json"
+            private_analysis.write_text(
+                json.dumps(analysis(PRIVATE_CLOUD_DISTRIBUTION_MODE)), encoding="utf-8",
+            )
+            (public_site / "data" / "latest-candidates.json").write_text(
+                json.dumps({
+                    "generatedAt": "2026-12-25T17:48:29+09:00",
+                    "scoreVersion": "3.0.0",
+                    "factorVersion": "test-v1",
+                    "weeklyPredictionSummary": {"status": "collecting", "recordCount": 3},
+                }),
+                encoding="utf-8",
+            )
+            predictions_path = public_site / "data" / "weekly-predictions-v1.json"
+            original = {
+                "schemaVersion": 1,
+                "predictionVersion": "weekly-prediction-v1.0",
+                "labelVersion": "next-open-5sessions-target-stop-v1.0",
+                "weeklyTargetVersion": "weekly-5pct-v1.0",
+                "scoreVersion": "3.0.0",
+                "factorVersion": "test-v1",
+                "priceBasis": "adjusted-ohlc",
+                "generatedAt": "2026-12-25T17:48:29+09:00",
+                "recordCount": 3,
+                "records": [
+                    {"predictionId": f"pred-{index:03d}", "note": "x" * 500}
+                    for index in range(3)
+                ],
+            }
+            predictions_path.write_text(json.dumps(original), encoding="utf-8")
+            source_bytes = predictions_path.read_bytes()
+            with (patch.object(private_deploy, "MAX_INLINE_PREDICTIONS_BYTES", 300),
+                  patch.object(private_deploy, "MAX_PREDICTION_SHARD_BYTES", 2200)):
+                destination = prepare_private_site(
+                    public_site=public_site,
+                    private_analysis=private_analysis,
+                    destination=root / "private-site",
+                )
+            self.assertEqual(predictions_path.read_bytes(), source_bytes)
+            manifest = json.loads((destination / "data" / "weekly-predictions-v1.json").read_text(encoding="utf-8"))
+            bundle = manifest["recordsBundle"]
+            self.assertEqual(manifest["records"], [])
+            self.assertEqual(manifest["recordCount"], 3)
+            self.assertEqual(bundle["recordCount"], 3)
+            self.assertGreater(len(bundle["shards"]), 1)
+            self.assertEqual(validate_private_site(destination, public_site=public_site), [])
+            (destination / bundle["shards"][0]["url"]).unlink()
+            self.assertTrue(
+                any("週5%予測分割" in error for error in validate_private_site(destination, public_site=public_site))
+            )
+
+    def test_private_validation_requires_weekly_predictions_when_declared(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            public_site = root / "outputs"
+            (public_site / "data").mkdir(parents=True)
+            (public_site / "investment-candidate-app.html").write_text("app", encoding="utf-8")
+            (public_site / "data" / "nikkei225-analysis.json").write_text(
+                json.dumps(analysis(PUBLIC_DISTRIBUTION_MODE)), encoding="utf-8",
+            )
+            private_analysis = root / "private-analysis.json"
+            private_analysis.write_text(
+                json.dumps(analysis(PRIVATE_CLOUD_DISTRIBUTION_MODE)), encoding="utf-8",
+            )
+            (public_site / "data" / "latest-candidates.json").write_text(
+                json.dumps({
+                    "generatedAt": "2026-12-25T17:48:29+09:00",
+                    "weeklyPredictionSummary": {"status": "collecting", "recordCount": 0},
+                }),
+                encoding="utf-8",
+            )
+            destination = prepare_private_site(
+                public_site=public_site,
+                private_analysis=private_analysis,
+                destination=root / "private-site",
+            )
+            errors = validate_private_site(destination, public_site=public_site)
+            self.assertTrue(any("週5%予測台帳" in error for error in errors))
+
     def test_password_middleware_uses_signed_secure_cookie_and_fails_closed(self) -> None:
         source = (
             ROOT / "cloudflare" / "functions" / "_middleware.js"

@@ -83,3 +83,21 @@ test("backup schedule and workflow input stay aligned", () => {
   assert.match(workflow, /force_refresh:\s*\n\s*description:.*\n\s*type: boolean\s*\n\s*default: true/);
   assert.match(workflow, /\[ "\$EVENT_NAME" = "workflow_dispatch" \] && \[ "\$FORCE_REFRESH" != "false" \]/);
 });
+
+test("watchdog deploy workflow preflight checks never print secrets or response bodies", () => {
+  const workflow = readFileSync(
+    new URL("../.github/workflows/deploy-update-watchdog.yml", import.meta.url), "utf8",
+  );
+  assert.match(workflow, /Preflight token and Worker access checks/);
+  assert.match(workflow, /workers\/services\/capital-gain-radar-update-watchdog/);
+  assert.match(workflow, /deploy-cloudflare-private\.yml/);
+  assert.match(workflow, /update-us-market-private\.yml/);
+  assert.match(workflow, /if: always\(\)\s*\n\s*run: rm -f "\$RUNNER_TEMP\/watchdog-secrets\.json"/);
+  const curlInvocations = workflow.match(/curl[\s\S]*?"https:\/\/api\.[^"]+"/g) || [];
+  assert.equal(curlInvocations.length, 2);
+  for (const call of curlInvocations) {
+    assert.match(call, /-o \/dev\/null/);
+    assert.match(call, /-w "%\{http_code\}"/);
+  }
+  assert.doesNotMatch(workflow, /echo[^\n]*\$(?:\{)?(?:WATCHDOG_GITHUB_TOKEN|CLOUDFLARE_API_TOKEN|CLOUDFLARE_WORKERS_API_TOKEN|CLOUDFLARE_ACCOUNT_ID)/);
+});

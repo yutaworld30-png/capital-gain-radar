@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from datetime import date, datetime, timedelta
 from statistics import mean, median
-from typing import Any
+from typing import Any, Callable
 
 from weekly_target import (
     WEEKLY_STOP_LIMIT,
@@ -25,6 +26,15 @@ DEFAULT_RETENTION_DAYS = 400
 CONTROL_LIMIT_PER_PROFILE = 25
 EVALUATED_OUTCOMES = {"target-first", "stop-first", "expired", "ambiguous"}
 PRIMARY_OUTCOMES = {"target-first", "stop-first", "expired"}
+PREDICTION_SHARD_URL_PATTERN = re.compile(r"data/weekly-predictions/part-\d{3}\.json\Z")
+PREDICTION_BUNDLE_META_KEYS = (
+    "predictionVersion",
+    "labelVersion",
+    "weeklyTargetVersion",
+    "scoreVersion",
+    "factorVersion",
+    "priceBasis",
+)
 
 STRICT_CHECK_LABELS = {
     "overallScore": "総合スコア75点以上",
@@ -810,3 +820,98 @@ def validate_accuracy_summary(payload: object, ledger: dict[str, object]) -> lis
         if any(not isinstance(conditions.get(key), list) for key in ("status", "scoreBands", "marketRegimes", "industries", "strictChecks")):
             errors.append(f"週5%予測実績 {profile} の条件別集計が不完全です。")
     return errors
+
+
+def validate_prediction_shards(
+    manifest: dict[str, object],
+    load_shard: Callable[[str], object],
+) -> list[str]:
+    bundle = manifest.get("recordsBundle")
+    record_count = manifest.get("recordCount")
+    shards = bundle.get("shards") if isinstance(bundle, dict) else None
+    if (
+        not isinstance(bundle, dict)
+        or bundle.get("status") != "available"
+        or bundle.get("schemaVersion") != 1
+        or bundle.get("generatedAt") != manifest.get("generatedAt")
+        or any(bundle.get(key) != manifest.get(key) for key in PREDICTION_BUNDLE_META_KEYS)
+        or manifest.get("records") != []
+        or isinstance(record_count, bool)
+        or not isinstance(record_count, int)
+        or bundle.get("recordCount") != record_count
+        or not isinstance(shards, list)
+        or not shards
+    ):
+        return ["週5%予測分割の索引が不正です。"]
+
+    total_count = 0
+    seen_ids: set[str] = set()
+    for index, entry in enumerate(shards):
+        expected_url = f"data/weekly-predictions/part-{index:03d}.json"
+        entry_count = entry.get("recordCount") if isinstance(entry, dict) else None
+        if (
+            not isinstance(entry, dict)
+            or entry.get("url") != expected_url
+            or isinstance(entry_count, bool)
+            or not isinstance(entry_count, int)
+            or entry_count <= 0
+        ):
+            return ["週5%予測分割のファイル指定が不正です。"]
+        try:
+            part = load_shard(expected_url)
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
+            return [f"週5%予測分割JSONを読み込めません: {error}"]
+        rows = part.get("records") if isinstance(part, dict) else None
+        if (
+            not isinstance(part, dict)
+            or part.get("schemaVersion") != 1
+            or part.get("generatedAt") != manifest.get("generatedAt")
+            or any(part.get(key) != manifest.get(key) for key in PREDICTION_BUNDLE_META_KEYS)
+            or not isinstance(rows, list)
+            or not rows
+            or len(rows) != entry_count
+        ):
+            return ["週5%予測分割の内容が不正です。"]
+        total_count += len(rows)
+        for row in rows:
+            identifier = row.get("predictionId") if isinstance(row, dict) else None
+            if not isinstance(identifier, str) or not identifier or identifier in seen_ids:
+                return ["週5%予測分割に空または重複IDがあります。"]
+            seen_ids.add(identifier)
+    if total_count != bundle.get("recordCount"):
+        return ["週5%予測分割のレコード数が一致しません。"]
+    return []
+
+
+def reassemble_prediction_ledger(
+    manifest: dict[str, object],
+    load_shard: Callable[[str], object],
+) -> dict[str, object]:
+    if "recordsBundle" not in manifest or manifest.get("recordsBundle") is None:
+        return manifest
+    cache: dict[str, object] = {}
+
+    def cached_load(url: str) -> object:
+        if url not in cache:
+            cache[url] = load_shard(url)
+        return cache[url]
+
+    errors = validate_prediction_shards(manifest, cached_load)
+    if errors:
+        raise ValueError(" / ".join(errors))
+    bundle = manifest["recordsBundle"]
+    assert isinstance(bundle, dict)
+    shards = bundle["shards"]
+    assert isinstance(shards, list)
+    combined: list[object] = []
+    for entry in shards:
+        assert isinstance(entry, dict)
+        part = cache[str(entry["url"])]
+        assert isinstance(part, dict)
+        rows = part["records"]
+        assert isinstance(rows, list)
+        combined.extend(rows)
+    return {
+        **{key: value for key, value in manifest.items() if key != "recordsBundle"},
+        "records": combined,
+    }
